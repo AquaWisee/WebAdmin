@@ -1,4 +1,4 @@
-import { ProblemDetails, TokenResponse } from '../types/auth';
+import { isWebStaffRole, ProblemDetails, TokenResponse } from '../types/auth';
 
 const DEFAULT_API_URL = 'http://localhost:5080';
 
@@ -21,7 +21,7 @@ export class ApiRequestError extends Error {
 async function parseError(response: Response): Promise<ApiRequestError> {
   if (response.status === 429) {
     return new ApiRequestError(
-      'Too many login attempts. Please wait a minute and try again.',
+      'Too many requests. Please wait a minute and try again.',
       429,
       'RATE_LIMITED'
     );
@@ -76,6 +76,29 @@ export async function loginWithPassword(
   return (await response.json()) as TokenResponse;
 }
 
+export async function refreshAuthSession(
+  refreshToken: string
+): Promise<TokenResponse> {
+  const response = await fetch(`${API_BASE_URL}/api/auth/refresh`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({ refreshToken }),
+  });
+
+  if (!response.ok) {
+    throw await parseError(response);
+  }
+
+  const next = (await response.json()) as TokenResponse;
+  if (!isWebStaffRole(next.user.role)) {
+    throw new ApiRequestError('Access restricted to web staff.', 403, 'FORBIDDEN');
+  }
+  return next;
+}
+
 export async function logoutSession(refreshToken: string): Promise<void> {
   try {
     await fetch(`${API_BASE_URL}/api/auth/logout`, {
@@ -88,4 +111,72 @@ export async function logoutSession(refreshToken: string): Promise<void> {
   } catch {
     // Best-effort revocation; local session is still cleared.
   }
+}
+
+export interface AuthContext {
+  session: TokenResponse;
+  onSessionRefreshed: (next: TokenResponse) => void;
+  onSessionExpired: () => void;
+}
+
+export interface ApiRequestOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  body?: unknown;
+}
+
+export async function apiRequest<T>(
+  path: string,
+  auth: AuthContext,
+  options: ApiRequestOptions = {}
+): Promise<T> {
+  const method = options.method ?? 'GET';
+  const hasBody = options.body !== undefined;
+  const serializedBody = hasBody ? JSON.stringify(options.body) : undefined;
+
+  const execute = (token: string) =>
+    fetch(`${API_BASE_URL}${path}`, {
+      method,
+      headers: {
+        Accept: 'application/json',
+        ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
+        Authorization: `Bearer ${token}`,
+      },
+      body: serializedBody,
+    });
+
+  let response: Response;
+  try {
+    response = await execute(auth.session.accessToken);
+  } catch {
+    throw new ApiRequestError(
+      `Unable to reach the AQUAWISE server (${API_BASE_URL}).`
+    );
+  }
+
+  if (response.status === 401 && auth.session.refreshToken) {
+    try {
+      const refreshed = await refreshAuthSession(auth.session.refreshToken);
+      auth.onSessionRefreshed(refreshed);
+      response = await execute(refreshed.accessToken);
+    } catch {
+      auth.onSessionExpired();
+      throw new ApiRequestError('Session expired. Please sign in again.', 401);
+    }
+  }
+
+  if (!response.ok) {
+    throw await parseError(response);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
+  const text = await response.text();
+  if (!text) return undefined as T;
+  return JSON.parse(text) as T;
+}
+
+export function apiGet<T>(path: string, auth: AuthContext): Promise<T> {
+  return apiRequest<T>(path, auth, { method: 'GET' });
 }

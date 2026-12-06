@@ -32,6 +32,11 @@ export interface TokenResponse {
   user: AuthUser;
 }
 
+export interface UserRef {
+  id: string;
+  fullName: string;
+}
+
 export interface ProblemDetails {
   title?: string;
   detail?: string;
